@@ -1,0 +1,35 @@
+name: Package Shamela 3.1 for Windows
+on:
+  push:
+    branches: [installer-3.1]
+    paths: ['.github/workflows/installer.yml', 'Installer.nsi']
+permissions:
+  contents: write
+concurrency: shamela-installer-3.1
+jobs:
+  installer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: packaging
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 0753befda4a670dc18858e016699972b34816f5d
+          persist-credentials: false
+          path: shamela
+      - name: Build offline installer with NSIS
+        run: |
+          docker run --rm -v "$PWD:/build" -w /build/packaging debian:trixie-slim sh -ec '
+            apt-get update -qq
+            apt-get install --no-install-recommends -y nsis
+            makensis -V3 Installer.nsi'
+          cp packaging/Shamela-3.1.patch packaging/Installer.nsi .
+          sha256sum Shamela-3.1-Setup.exe Shamela-3.1.patch Installer.nsi > SHA256SUMS.txt
+      - name: Attach installer and source to v3.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v3.1 --repo "$GITHUB_REPOSITORY" Shamela-3.1-Setup.exe Shamela-3.1.patch Installer.nsi SHA256SUMS.txt

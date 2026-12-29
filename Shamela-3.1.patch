@@ -1,0 +1,939 @@
+diff --git a/Setup-And-Launch.cmd b/Setup-And-Launch.cmd
+index c61fdf8..b5238ec 100644
+--- a/Setup-And-Launch.cmd
++++ b/Setup-And-Launch.cmd
+@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
+ cd /d "%~dp0"
+ 
+ echo ============================================================
+-echo   المكتبة الشاملة المطورة 3.0 - التجهيز والتشغيل التلقائي
++echo   المكتبة الشاملة المطورة 3.1 - التجهيز والتشغيل التلقائي
+ echo ============================================================
+ echo.
+ 
+@@ -28,18 +28,18 @@ for %%D in ("%~dp0." "%DL_DIR%") do (
+     )
+ )
+ 
+-REM 2. Create Desktop shortcut for v3.0
+-echo [*] جاري إنشاء اختصار المكتبة الشاملة المطورة 3.0 على سطح المكتب...
++REM 2. Create Desktop shortcut for v3.1
++echo [*] جاري إنشاء اختصار المكتبة الشاملة المطورة 3.1 على سطح المكتب...
+ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+   "$ws = New-Object -ComObject WScript.Shell; " ^
+   "$desk = [Environment]::GetFolderPath('Desktop'); " ^
+-  "$sc = $ws.CreateShortcut((Join-Path $desk 'المكتبة الشاملة المطورة 3.0.lnk')); " ^
++  "$sc = $ws.CreateShortcut((Join-Path $desk 'المكتبة الشاملة المطورة 3.1.lnk')); " ^
+   "$sc.TargetPath = '%~dp0shamela.exe'; " ^
+   "$sc.WorkingDirectory = '%~dp0'; " ^
+   "$sc.IconLocation = '%~dp0shamela.exe,0'; " ^
+-  "$sc.Description = 'المكتبة الشاملة المطورة 3.0 — تنزيل وفهرسة متعددة الـ JVM فائقة السرعة + إدارة القرص + البحث بالمعنى داخل الكتاب + OCR Pro + MCP'; " ^
++  "$sc.Description = 'المكتبة الشاملة المطورة 3.1 — تنزيل وفهرسة متعددة الـ JVM فائقة السرعة + إدارة القرص + البحث بالمعنى داخل الكتاب + OCR Pro + MCP'; " ^
+   "$sc.Save()"
+ 
+-echo [*] جاري تشغيل المكتبة الشاملة المطورة 3.0...
++echo [*] جاري تشغيل المكتبة الشاملة المطورة 3.1...
+ start "" "%~dp0shamela.exe"
+ exit /b 0
+diff --git a/app/win/64/112/lib/shamela_ext/abl_bridge/indexer.py b/app/win/64/112/lib/shamela_ext/abl_bridge/indexer.py
+index ffc71cf..679f0de 100644
+--- a/app/win/64/112/lib/shamela_ext/abl_bridge/indexer.py
++++ b/app/win/64/112/lib/shamela_ext/abl_bridge/indexer.py
+@@ -269,8 +269,21 @@ def _make_thread_book_doc(engine, bid, sorter):
+     return doc
+ 
+ 
++def _download_writer():
++    """Load once per download session. Older embedded JPype can use BookLengths as before."""
++    try:
++        import jpype
++        helper = Path(shamela_sync.get_shamela_home()) / "ext_runtime" / "src" / "shamela-fast.jar"
++        if helper.is_file():
++            jpype.addClassPath(str(helper))
++            return jpype.JClass("shamela.download.SinglePass")
++    except Exception:
++        # Only class loading can fall back. Never retry after adding a document.
++        return None
++
++
+ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorter=None,
+-                                page_writer=None, title_writer=None):
++                                page_writer=None, title_writer=None, download_writer=None):
+     """Thread-safe high-speed indexer directly into Shamela's native Lucene 10.6.1 writers.
+ 
+     - Uses thread-local engine.Field + per-call LuceneDocument (100% thread-safe across 8+ threads).
+@@ -293,6 +306,7 @@ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorte
+     Field = engine.Field
+     FieldType = engine.FieldType
+     BookLengths = getattr(engine, "BookLengths", None)
++    single_pass = download_writer if BookLengths else None
+     page_analyzer = page_writer.getAnalyzer() if BookLengths else None
+     title_analyzer = title_writer.getAnalyzer() if BookLengths else None
+ 
+@@ -344,10 +358,12 @@ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorte
+             if fnums:
+                 _add(Field("n_foot", _ANALYSE, " ".join(fnums)).field())
+ 
+-        if BookLengths:
+-            BookLengths.add(doc, page_analyzer, True)
+-
+-        _add_page_doc(doc)
++        if single_pass:
++            single_pass.write(page_writer, doc, True)
++        else:
++            if BookLengths:
++                BookLengths.add(doc, page_analyzer, True)
++            _add_page_doc(doc)
+ 
+     for tid, tparent, ttitle in titles:
+         if not ttitle:
+@@ -371,10 +387,12 @@ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorte
+             _add(Field("n_body", _ANALYSE, " ".join(tnums)).field())
+         _add(Field("parent", _KEY, str(int(tparent or 0))).field())
+ 
+-        if BookLengths:
+-            BookLengths.add(doc, title_analyzer, False)
+-
+-        _add_title_doc(doc)
++        if single_pass:
++            single_pass.write(title_writer, doc, False)
++        else:
++            if BookLengths:
++                BookLengths.add(doc, title_analyzer, False)
++            _add_title_doc(doc)
+ 
+ 
+ def _commit_lucene_indexes(names):
+@@ -698,6 +716,7 @@ class BatchInstallSession(object):
+     def _ensure_writers_and_pool(self):
+         import engine
+         if self._page_writer is None:
++            self._download_writer = _download_writer()
+             self._page_writer = engine.Index.writer("page")
+         if self._title_writer is None:
+             self._title_writer = engine.Index.writer("title")
+@@ -755,6 +774,7 @@ class BatchInstallSession(object):
+             sorter=sorter,
+             page_writer=self._page_writer,
+             title_writer=self._title_writer,
++            download_writer=self._download_writer,
+         )
+         self._installed_set.add(bid)
+ 
+diff --git a/ext_runtime/src/BulkAnalyzer.java b/ext_runtime/src/BulkAnalyzer.java
+new file mode 100644
+index 0000000..c564709
+--- /dev/null
++++ b/ext_runtime/src/BulkAnalyzer.java
+@@ -0,0 +1,75 @@
++package shamela.download;
++
++import java.io.IOException;
++import java.io.Reader;
++import java.io.StringReader;
++import java.io.UncheckedIOException;
++import java.util.*;
++import ws.shamela.CustomAnalyzer;
++
++/**
++ * For the worker's positions-only text fields. Stored fields still use the
++ * original string. Do not use for highlighting or fields that store offsets.
++ */
++public final class BulkAnalyzer extends CustomAnalyzer {
++    private final Stage[] stages;
++
++    public BulkAnalyzer(String tokenizer, LinkedHashSet<HashMap<String,String>> maps,
++                        LinkedHashSet<HashMap<String,String>> synonyms) {
++        super(tokenizer, new LinkedHashSet<>(), synonyms);
++        stages = maps.stream().map(Stage::new).toArray(Stage[]::new);
++    }
++
++    @Override protected Reader initReader(String field, Reader source) {
++        // Preserve Shamela's HTML stripping and split-word handling before normalization.
++        return normalize(super.initReader(field, source), stages);
++    }
++
++    static Reader normalize(Reader input, Stage[] stages) {
++        try (Reader clean = input) {
++            StringBuilder text = new StringBuilder();
++            char[] buf = new char[2048];
++            for (int n; (n = clean.read(buf)) != -1;) text.append(buf, 0, n);
++            String value = text.toString();
++            for (Stage stage : stages) value = stage.apply(value);
++            return new StringReader(value);
++        } catch (IOException e) {
++            throw new UncheckedIOException(e);
++        }
++    }
++
++    private record Rule(String key, String value) {}
++
++    // Same leftmost-longest, non-recursive replacement as MappingCharFilter.
++    // Compile the existing maps once; do not duplicate Arabic spelling rules.
++    static final class Stage {
++        private final Rule[][] byFirst = new Rule[65536][];
++        Stage(Map<String,String> map) {
++            Map<Character,List<Rule>> grouped = new HashMap<>();
++            map.forEach((k,v) -> grouped.computeIfAbsent(k.charAt(0), c -> new ArrayList<>())
++                    .add(new Rule(k,v)));
++            grouped.forEach((c,rules) -> {
++                rules.sort(Comparator.comparingInt((Rule rule) -> rule.key.length()).reversed());
++                byFirst[c] = rules.toArray(Rule[]::new);
++            });
++        }
++
++        String apply(String text) {
++            StringBuilder out = null;
++            int start = 0;
++            for (int i = 0; i < text.length(); i++) {
++                Rule[] candidates = byFirst[text.charAt(i)];
++                if (candidates == null) continue;
++                for (Rule rule : candidates) {
++                    if (!text.startsWith(rule.key, i)) continue;
++                    if (out == null) out = new StringBuilder(text.length());
++                    out.append(text, start, i).append(rule.value);
++                    start = i + rule.key.length();
++                    i = start - 1;
++                    break;
++                }
++            }
++            return out == null ? text : out.append(text, start, text.length()).toString();
++        }
++    }
++}
+diff --git a/ext_runtime/src/CachedMorphology.java b/ext_runtime/src/CachedMorphology.java
+new file mode 100644
+index 0000000..18e24cb
+--- /dev/null
++++ b/ext_runtime/src/CachedMorphology.java
+@@ -0,0 +1,105 @@
++package shamela.download;
++
++import java.io.IOException;
++import java.io.Reader;
++import org.apache.lucene.analysis.charfilter.HTMLStripCharFilter;
++import ws.shamela.SplitWordCharFilter;
++import java.util.*;
++import org.apache.lucene.analysis.TokenFilter;
++import org.apache.lucene.analysis.TokenStream;
++import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
++import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
++import ws.shamela.ArabicRootStemFilter;
++import ws.shamela.MorphologyAnalyzer;
++import ws.shamela.StemStore;
++
++/** Memoize the original stem filter's ordered alternatives, never whole pages. */
++public final class CachedMorphology extends MorphologyAnalyzer {
++    private final BulkAnalyzer.Stage[] stages;
++
++    public CachedMorphology(LinkedHashSet<HashMap<String,String>> maps, StemStore store) {
++        super(new LinkedHashSet<>(), store, true);
++        stages = maps.stream().map(BulkAnalyzer.Stage::new).toArray(BulkAnalyzer.Stage[]::new);
++        // Obtain the original tokenizer and lowercase filter, then wrap the
++        // same root filter below. Its input is a single normalized word.
++        stem = false;
++    }
++
++    @Override protected Reader initReader(String field, Reader input) {
++        // The 3.0 mapping removes tashkeel and tatweel, followed by the basic
++        // map (which also removes tatweel). These fields do not store offsets.
++        return BulkAnalyzer.normalize(new SplitWordCharFilter(new HTMLStripCharFilter(input)), stages);
++    }
++
++    @Override protected TokenStreamComponents createComponents(String field) {
++        var original = super.createComponents(field);
++        return new TokenStreamComponents(original.getSource(),
++                new CachedRoots(original.getTokenStream(), stemStore));
++    }
++
++    private static final class Word extends TokenStream {
++        private final CharTermAttribute term = addAttribute(CharTermAttribute.class);
++        private String word;
++        @Override public boolean incrementToken() {
++            if (word == null) return false;
++            clearAttributes();
++            term.append(word);
++            word = null;
++            return true;
++        }
++    }
++
++    private static final class CachedRoots extends TokenFilter {
++        private final CharTermAttribute term = addAttribute(CharTermAttribute.class);
++        private final PositionIncrementAttribute position = addAttribute(PositionIncrementAttribute.class);
++        private final Word word = new Word();
++        private final ArabicRootStemFilter filter;
++        private final Map<String,String[]> cache = new LinkedHashMap<>(8192, 0.75f, true) {
++            @Override protected boolean removeEldestEntry(Map.Entry<String,String[]> entry) {
++                return size() > 32768;
++            }
++        };
++        private String[] roots;
++        private int next;
++
++        CachedRoots(TokenStream input, StemStore store) {
++            super(input);
++            filter = new ArabicRootStemFilter(word, store);
++        }
++
++        private String[] lookup(String key) throws IOException {
++            String[] known = cache.get(key);
++            if (known != null) return known;
++            word.word = key;
++            filter.reset();
++            var result = new ArrayList<String>(4);
++            while (filter.incrementToken()) result.add(word.term.toString());
++            filter.end();
++            String[] found = result.toArray(String[]::new);
++            if (key.length() <= 48) cache.put(key, found);
++            return found;
++        }
++
++        @Override public void reset() throws IOException {
++            super.reset();
++            roots = null;
++        }
++
++        @Override public boolean incrementToken() throws IOException {
++            if (roots == null || next == roots.length) {
++                if (!input.incrementToken()) return false;
++                roots = lookup(term.toString());
++                next = 0;
++                if (roots.length == 0) return true;
++            } else {
++                position.setPositionIncrement(0);
++            }
++            term.setEmpty().append(roots[next++]);
++            return true;
++        }
++
++        @Override public void close() throws IOException {
++            try { filter.close(); } finally { super.close(); }
++        }
++    }
++}
+diff --git a/ext_runtime/src/SinglePass.java b/ext_runtime/src/SinglePass.java
+new file mode 100644
+index 0000000..6adafca
+--- /dev/null
++++ b/ext_runtime/src/SinglePass.java
+@@ -0,0 +1,74 @@
++package shamela.download;
++
++import java.io.IOException;
++import java.util.ArrayList;
++import org.apache.lucene.analysis.Analyzer;
++import org.apache.lucene.analysis.TokenFilter;
++import org.apache.lucene.analysis.TokenStream;
++import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
++import org.apache.lucene.document.Document;
++import org.apache.lucene.document.Field;
++import org.apache.lucene.document.NumericDocValuesField;
++import org.apache.lucene.index.IndexableField;
++import org.apache.lucene.index.IndexWriter;
++import org.apache.lucene.util.SmallFloat;
++
++/** Only for Shamela 3.0's page and title schema and Lucene 10.6.1. */
++public final class SinglePass {
++    private SinglePass() {}
++
++    // Lucene indexes fields in iteration order. Refuse to publish a bogus
++    // length if a future writer reads the value before consuming the text.
++    private static final class Length extends NumericDocValuesField {
++        Length(String name) { super(name, 0L); }
++        @Override public Number numericValue() {
++            Number n = super.numericValue();
++            if (n.longValue() < 0) throw new IllegalStateException("Unfinished " + name());
++            return n;
++        }
++    }
++
++    private static final class CountedText extends Field {
++        private final Length length;
++        CountedText(IndexableField field, Length length) {
++            super(field.name(), field.stringValue(), field.fieldType());
++            this.length = length;
++            length.setLongValue(-1);
++        }
++
++        @Override public TokenStream tokenStream(Analyzer analyzer, TokenStream reuse) {
++            return new TokenFilter(analyzer.tokenStream(name(), stringValue())) {
++                private final PositionIncrementAttribute pos = addAttribute(PositionIncrementAttribute.class);
++                private int count;
++                @Override public boolean incrementToken() throws IOException {
++                    if (!input.incrementToken()) return false;
++                    // BookLengths.add counts non-overlapping tokens, not position gaps.
++                    if (pos.getPositionIncrement() != 0) count++;
++                    return true;
++                }
++                @Override public void end() throws IOException {
++                    super.end();
++                    length.setLongValue(Byte.toUnsignedInt(SmallFloat.intToByte4(count)));
++                }
++            };
++        }
++    }
++
++    /** Keep the caller's reusable Document unchanged, including its stored text. */
++    public static void write(IndexWriter writer, Document doc, boolean page) throws IOException {
++        Length body = new Length("len_body");
++        Length foot = page ? new Length("len_foot") : null;
++        var fields = new ArrayList<IndexableField>(doc.getFields().size() + 2);
++        for (IndexableField f : doc) {
++            switch (f.name()) {
++                case "body" -> fields.add(new CountedText(f, body));
++                case "foot" -> fields.add(new CountedText(f, foot));
++                case "len_body", "len_foot" -> { /* Recomputed below. */ }
++                default -> fields.add(f);
++            }
++        }
++        fields.add(body);
++        if (page) fields.add(foot);
++        writer.addDocument(fields);
++    }
++}
+diff --git a/ext_runtime/src/abl_sharded_worker.py b/ext_runtime/src/abl_sharded_worker.py
+index 8e3fc8f..3c595b4 100644
+--- a/ext_runtime/src/abl_sharded_worker.py
++++ b/ext_runtime/src/abl_sharded_worker.py
+@@ -1,10 +1,10 @@
+ # -*- coding: utf-8 -*-
+-"""Ultra-Fast Persistent Multi-JVM Sharded Downloader & Native Lucene 10.6.1 Indexer (v3.0).
++"""Ultra-Fast Persistent Multi-JVM Sharded Downloader & Native Lucene 10.6.1 Indexer (v3.1).
+ 
+ Runs in ext_runtime (Python 3.12 + zstandard + JPype).
+ Architecture:
+   - Spawns N persistent shard worker processes (default min(6, cpu_count//2)), each hosting
+-    its own warm JVM with Shamela's 100%-exact CustomAnalyzer + MorphologyAnalyzer + BookLengths.
++    its own warm JVM with Shamela's position-compatible text, morphology and length indexing.
+   - Zero GIL contention, zero MemoryStemStore synchronized lock contention across shards.
+   - Processes books in continuous rolling waves (default 60 books/wave) without ever restarting JVMs.
+   - Inside each shard: concurrent Keep-Alive HTTP/1.1 downloads + in-RAM zstd/SQLite extraction
+@@ -115,9 +115,9 @@ def _tokenize_str(jpype, text, analyzer):
+ 
+ 
+ def _build_exact_shamela_wrapper(jpype):
+-    """Build 100% byte-identical PerFieldAnalyzerWrapper to Shamela's engine.Analyzer.wrapper('page')."""
++    """Use the 3.0 rules for positions-only indexing; never for highlighting."""
+     CustomAnalyzer = jpype.JClass("ws.shamela.CustomAnalyzer")
+-    MorphologyAnalyzer = jpype.JClass("ws.shamela.MorphologyAnalyzer")
++    MorphologyAnalyzer = jpype.JClass("shamela.download.CachedMorphology")
+     MemoryStemStore = jpype.JClass("ws.shamela.MemoryStemStore")
+     PerFieldAnalyzerWrapper = jpype.JClass("org.apache.lucene.analysis.miscellaneous.PerFieldAnalyzerWrapper")
+     WhitespaceAnalyzer = jpype.JClass("org.apache.lucene.analysis.core.WhitespaceAnalyzer")
+@@ -145,13 +145,13 @@ def _build_exact_shamela_wrapper(jpype):
+             syn_dict[k_toks[0]] = "\x00".join(v_toks)
+     base_an.close()
+ 
+-    shamela_an = CustomAnalyzer("letter", cf_set, _jlset(jpype, [_jmap(jpype, syn_dict)]))
++    shamela_an = jpype.JClass("shamela.download.BulkAnalyzer")("letter", cf_set, _jlset(jpype, [_jmap(jpype, syn_dict)]))
+     white_an = WhitespaceAnalyzer()
+ 
+     # 3. Exact MorphologyAnalyzer(basicMap, MemoryStemStore, remove_tashkeel=True)
+-    basic_set = _jlset(jpype, [_jmap(jpype, _BASIC_CHAR_MAP)])
++    basic_set = _jlset(jpype, [_jmap(jpype, _DIACRITICS_MAP), _jmap(jpype, _BASIC_CHAR_MAP)])
+     stem_store = MemoryStemStore(120000)
+-    morph_an = MorphologyAnalyzer(basic_set, stem_store, True)
++    morph_an = MorphologyAnalyzer(basic_set, stem_store)
+ 
+     fmap = jpype.JClass("java.util.HashMap")()
+     for f in ("body", "foot", "comment", "hint", "content", "name", "quote", "single", "double", "author"):
+@@ -175,8 +175,9 @@ def _start_worker_jvm(home: Path, heap_mb: int = 512):
+     jpype.startJVM(
+         str(jvm_dll),
+         "--add-modules=jdk.incubator.vector",
++        "-XX:ActiveProcessorCount=2",  # limit competing compiler and GC threads per JVM
+         f"-Xmx{heap_mb}m",
+-        classpath=[str(l_subdirs[-1] / "*")],
++        classpath=[str(l_subdirs[-1] / "*"), str(THIS_DIR / "shamela-fast.jar")],
+         convertStrings=True,
+     )
+     return jpype
+@@ -210,7 +211,7 @@ def _shard_worker_loop(
+         Lucene104Codec = jpype.JClass("org.apache.lucene.codecs.lucene104.Lucene104Codec")
+         Mode = jpype.JClass("org.apache.lucene.codecs.lucene104.Lucene104Codec$Mode")
+         Paths = jpype.JClass("java.nio.file.Paths")
+-        BookLengths = jpype.JClass("ws.shamela.BookLengths")
++        SinglePass = jpype.JClass("shamela.download.SinglePass")
+         Document = jpype.JClass("org.apache.lucene.document.Document")
+         JField = jpype.JClass("org.apache.lucene.document.Field")
+         JFieldType = jpype.JClass("org.apache.lucene.document.FieldType")
+@@ -236,7 +237,9 @@ def _shard_worker_loop(
+         ft_ana = _make_ft(False, True, IndexOptions.DOCS_AND_FREQS_AND_POSITIONS)
+ 
+         http_pool = abl_worker.KeepAliveHttpsPool(max_idle=16)
+-        dl_pool = ThreadPoolExecutor(max_workers=8)
++        # Coordinators waiting on volumes must not occupy the network threads.
++        dl_pool = ThreadPoolExecutor(max_workers=6)
++        volume_pool = ThreadPoolExecutor(max_workers=8)
+         _findall_digits = _DIGITS_RE.findall
+ 
+         resp_q.put({"type": "worker_ready", "shard": shard_idx})
+@@ -268,13 +271,13 @@ def _shard_worker_loop(
+                 sub_pdf = {}
+                 if need_text:
+                     for vi, sid, plbl, _ in vols:
+-                        sub_text[dl_pool.submit(
++                        sub_text[volume_pool.submit(
+                             abl_worker.fetch_and_extract_single_volume,
+                             int(sid), str(plbl), cache_dir, abl_src, stop_ev, http_pool
+                         )] = int(vi)
+                 if need_pdf:
+                     for vi, sid, plbl, psz in pdf_vols:
+-                        sub_pdf[dl_pool.submit(
++                        sub_pdf[volume_pool.submit(
+                             abl_worker.fetch_single_volume_pdf,
+                             int(sid), int(vi), str(plbl), int(psz), staging_pdf_dir, abl_src, stop_ev, http_pool
+                         )] = int(vi)
+@@ -373,11 +376,14 @@ def _shard_worker_loop(
+             finally:
+                 con.close()
+ 
+-            for _ in range(5):
++            for attempt in range(5):
+                 try:
+                     os.replace(str(tmp_bdb), str(target_book_db))
+                     break
+                 except OSError:
++                    if attempt == 4:
++                        tmp_bdb.unlink(missing_ok=True)
++                        raise
+                     time.sleep(0.1)
+ 
+             return {
+@@ -436,23 +442,27 @@ def _shard_worker_loop(
+                 # Submit downloads concurrently; index each book the millisecond its download completes!
+                 in_flight = {}
+                 t_idx_next = 0
+-                max_dl_ahead = 6
+-
+-                while t_idx_next < len(tasks) and len(in_flight) < max_dl_ahead and not _is_stopped():
+-                    ti = tasks[t_idx_next]
+-                    t_idx_next += 1
+-                    in_flight[dl_pool.submit(_download_one_work, ti, stop_ev)] = ti
+-
++                def fill_queue():
++                    nonlocal t_idx_next
++                    # Avoid buffering several encyclopedias in one JVM's Python process.
++                    pages = sum(t["estimated_pages"] for t in in_flight.values())
++                    while t_idx_next < len(tasks) and len(in_flight) < 6 and not _is_stopped():
++                        task = tasks[t_idx_next]
++                        if in_flight and pages + task["estimated_pages"] > 5000:
++                            break
++                        t_idx_next += 1
++                        pages += task["estimated_pages"]
++                        in_flight[dl_pool.submit(_download_one_work, task, stop_ev)] = task
++
++                fill_queue()
+                 while in_flight:
+                     if _is_stopped():
+                         stop_ev.set()
+-                    done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
++                    done_set, _ = wait(in_flight.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
+                     for fut in done_set:
+                         ti = in_flight.pop(fut)
+-                        if t_idx_next < len(tasks) and not _is_stopped():
+-                            nti = tasks[t_idx_next]
+-                            t_idx_next += 1
+-                            in_flight[dl_pool.submit(_download_one_work, nti, stop_ev)] = nti
++                        if not stop_ev.is_set():
++                            fill_queue()
+                         try:
+                             res = fut.result()
+                         except InterruptedError:
+@@ -525,8 +535,7 @@ def _shard_worker_loop(
+                                     if fnums:
+                                         p_doc.add(JField("n_foot", " ".join(fnums), ft_ana))
+ 
+-                                BookLengths.add(p_doc, wrapper, True)
+-                                pw.addDocument(p_doc)
++                                SinglePass.write(pw, p_doc, True)
+                                 has_page_docs = True
+ 
+                             t_doc = Document()
+@@ -567,8 +576,7 @@ def _shard_worker_loop(
+                                 tnums = _findall_digits(t_str)
+                                 if tnums:
+                                     t_doc.add(JField("n_body", " ".join(tnums), ft_ana))
+-                                BookLengths.add(t_doc, wrapper, False)
+-                                tw.addDocument(t_doc)
++                                SinglePass.write(tw, t_doc, False)
+                                 has_title_docs = True
+ 
+                             completed_items.append({
+@@ -616,11 +624,23 @@ def _shard_worker_loop(
+             })
+ 
+         dl_pool.shutdown(wait=True)
++        volume_pool.shutdown(wait=True)
+         http_pool.close_all()
+     except Exception:
+         resp_q.put({"type": "worker_fatal", "shard": shard_idx, "error": traceback.format_exc()})
+ 
+ 
++def _balance_wave(tasks, n_shards):
++    """Longest estimated work first, without moving books across commit boundaries."""
++    buckets = [[] for _ in range(n_shards)]
++    loads = [0] * n_shards
++    for task in sorted(tasks, key=lambda t: t["weight"], reverse=True):
++        idx = min(range(n_shards), key=loads.__getitem__)
++        buckets[idx].append(task)
++        loads[idx] += task["weight"]
++    return buckets
++
++
+ def run_sharded_download(
+     home: Path,
+     abl_src: Path,
+@@ -691,12 +711,18 @@ def run_sharded_download(
+         for r in target_rows:
+             bid = int(r[0])
+             vols = bcon.execute(
+-                "SELECT vol_index, sid, part_label, pdf_size FROM work_volumes WHERE bid = ? ORDER BY vol_index",
++                "SELECT vol_index, sid, part_label, pdf_size, page_count, zstd_size FROM work_volumes WHERE bid = ? ORDER BY vol_index",
+                 (bid,),
+             ).fetchall()
+             if not vols:
+                 continue
++            # Compressed bytes proxy text density. Pages include per-document costs.
++            pages = sum(max(0, int(v[4] or 0)) for v in vols) if not r[3] else 0
++            size = sum(max(0, int(v[5] or 0)) for v in vols) if not r[3] else 0
++            pdf_size = sum(int(v[3] or 0) for v in vols) if with_pdf and not r[4] else 0
+             all_tasks.append({
++                "estimated_pages": pages,
++                "weight": 1 + pages + size // 768 + pdf_size // 16384,
+                 "bid": bid,
+                 "title": r[1] or "",
+                 "volumes_count": int(r[2] or 1),
+@@ -716,7 +742,7 @@ def run_sharded_download(
+         return
+ 
+     cpu_cnt = os.cpu_count() or 4
+-    n_shards = max(2, min(int(num_shards), total_works, max(2, cpu_cnt - 2)))
++    n_shards = max(1, min(int(num_shards), total_works, max(2, cpu_cnt - 2)))
+     ctx = mp.get_context("spawn")
+     cmd_qs = [ctx.Queue() for _ in range(n_shards)]
+     resp_q = ctx.Queue()
+@@ -731,6 +757,15 @@ def run_sharded_download(
+         procs.append(p)
+ 
+     stop_p = Path(stop_file) if stop_file else None
++    def next_response():
++        while True:
++            try:
++                return resp_q.get(timeout=1)
++            except queue.Empty:
++                for proc in procs:
++                    if proc.exitcode is not None:
++                        raise RuntimeError(f"توقف عامل الفهرسة قبل إنهاء الدفعة ({proc.exitcode})")
++
+     installed_total = 0
+     failed_all = []
+ 
+@@ -738,7 +773,7 @@ def run_sharded_download(
+         # Wait for all persistent shard JVMs to initialize (~0.5s parallel)
+         ready_cnt = 0
+         while ready_cnt < n_shards:
+-            ev = resp_q.get()
++            ev = next_response()
+             if ev["type"] == "worker_ready":
+                 ready_cnt += 1
+             elif ev["type"] == "worker_fatal":
+@@ -756,11 +791,8 @@ def run_sharded_download(
+             wave_dir = shards_root / wave_id
+             wave_dir.mkdir(parents=True, exist_ok=True)
+ 
+-            # Distribute round-robin by volume/page weight so all shards finish simultaneously!
+             active_shards = 0
+-            buckets = [[] for _ in range(n_shards)]
+-            for idx_t, t in enumerate(wave_tasks):
+-                buckets[idx_t % n_shards].append(t)
++            buckets = _balance_wave(wave_tasks, n_shards)
+ 
+             for s_idx in range(n_shards):
+                 if buckets[s_idx]:
+@@ -778,7 +810,7 @@ def run_sharded_download(
+             wave_items = []
+ 
+             while done_shards < active_shards:
+-                ev = resp_q.get()
++                ev = next_response()
+                 etype = ev.get("type")
+                 if etype == "book_indexed":
+                     abl_worker.emit({
+diff --git a/ext_runtime/src/abl_worker.py b/ext_runtime/src/abl_worker.py
+index c109b76..2d78d43 100644
+--- a/ext_runtime/src/abl_worker.py
++++ b/ext_runtime/src/abl_worker.py
+@@ -519,7 +519,8 @@ def _extract_pages_from_sqlite_con(con: sqlite3.Connection, source_label: str):
+         if pid not in seq_map:
+             continue
+         obj = _loads(raw_props) if raw_props else {}
+-        nodes[nid] = (pid, parent_id, obj)
++        # Release unused JSON metadata as soon as each row is decoded.
++        nodes[nid] = (parent_id, obj.get("_type") == "footnote", obj.get("Content"))
+         groups[pid].append(nid)
+ 
+     pages = []
+@@ -528,9 +529,8 @@ def _extract_pages_from_sqlite_con(con: sqlite3.Connection, source_label: str):
+         pdf_pno = int(num) if (num is not None and int(num) > 0) else seq_no
+         body, foot = [], []
+         for nid in groups[pid]:
+-            _, parent_id, obj = nodes[nid]
+-            content_txt = obj.get("Content")
+-            if content_txt is None or obj.get("_type") == "footnote":
++            parent_id, is_marker, content_txt = nodes[nid]
++            if content_txt is None or is_marker:
+                 continue
+             is_foot = False
+             if parent_id is not None:
+@@ -541,10 +541,10 @@ def _extract_pages_from_sqlite_con(con: sqlite3.Connection, source_label: str):
+                     anc = nodes.get(cur_p)
+                     if not anc:
+                         break
+-                    if anc[2].get("_type") == "footnote":
++                    if anc[1]:
+                         is_foot = True
+                         break
+-                    cur_p = anc[1]
++                    cur_p = anc[0]
+             (foot if is_foot else body).append(str(content_txt))
+         lbl_str = str(label if (label is not None and str(label).strip()) else (num or seq_no)).strip()
+         pages.append((seq_no, pdf_pno, lbl_str, "\n".join(body), "\n".join(foot)))
+diff --git a/ext_runtime/src/shamela-fast.jar b/ext_runtime/src/shamela-fast.jar
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a98668ff8d7370544bfcae4a199cacea5993431
+GIT binary patch
+literal 13413
+zcmb7q1yo$ivNj<&g9RPjJ-AzNAKab5;O-uDAh=F&cL?qfBv^0{?hxD(0t86-$vyAh
+z<lT2(-u-LVthHxWcXjQ(tE;}M{!|p6!lA&xAi=<3T4ou-{3ggSa4;Y#4YB8PO46)9
+zhGAe-9*5$<AR!_BkD)k^)BZISB&H-MEv2r(0+Rj$8XZwoc+N6~rtq9`d~~8-jct~5
+zW7ma69>gpMnsP61P-BCQ+y@deS+x|>f@wcle|EWWdGfdtB9codoI2m5Uf##=&z1i&
+zGRfk<8~JEAjH{KYJ=o5a_1CESe;bAM+bDBKPX{|kQ}cfe|NGma|GVMh?sm3f4yJbA
+zK42GWHFrBOi<zCNt80vgp)$4@j<EWYgFe0<V`;9AWbR4utYgnJ>~4Z|4K7iy$r5Y9
+zJcTz|ZDa)ZAQ4$g_RSu$jW~|AMW{+W(T3@sN6B8c?`c}=-QL-vBaE%i7&(Lj&6xz5
+z8t8&}AEC|caHicPr7rLsvQuuIu|@>RQ}bqx!I>uH5O5H+Om$wqSJCO1PBgYx_^bt9
+zZ5FWQX^!new)9wThTC=TW0&X*5PP@HU;NHk)0|46E|S5y@44}g+-zyAkON1d&|)t;
+z^P59${Bme7F3x&OtbPl~&;GQD*E|Xbw|Y=p{Qz5l*7=Pcrm>$xD}ZTUo^<kao-=v6
+zQR6)WJ@GWb8p9cTpRatq`wX7`4^s)g_Kv)j(RcVp`b{D(;apztDWuGbB0h$EDQAy<
+zlV4=+QFzAHFQ}dni_TM1c)l|ab$SOn@F9!@sK2>Vyvj6wv(lEFeZ=3fjD1*K(;Z(d
+zsDc*DH<CNWnF-2I>@gFXI@cKF6tbi@Kyvq6=ERUPcFK8eMYy*EpbLpfyGl5YkjH2l
+zI)T!xEVd<+bP<_4@i||&Fs-39AEX*83xousMYTJ?4epIpJa`h_HF559FXJhRGL&Yu
+zv@sGwfuE}8A|dmDYu4~-)ywW3`$!1U<<4Bgbah8Mcck2s!UpME^-C>{9GFPmZT!?)
+zCzLTAq5gAZd(}pmajWMAqP7Ck2BDfE@_sXyZ?@=FG|0#JB+zfLhDnMj{4k%8KJAnV
+zq+_2!R8A6@lN#3H>&>F)qLSJZD88LV-ll7)K_M)a-FG5L@9ynx*Bym-CZ&m_iun5O
+zm|qwDiU5j9*Nn!zg=GY%G`R0i%37ABts{nu{qT>iB78!369@|f;|BkyP0H|pdbPTn
+zspWsUb(Z!wS8R8j2R~PPLOjB9u}H0|U^#W9FtysUFdh{mIkD#mPcWK>nop)r92Qq`
+zj{G;?mU?Z+$VjQG)`n@tuctcSM-e0XuY+npgiEoUX{%=!rxU)8#y?s(oUufSSl~B;
+z^@C*~_#%)E3b4*=>&P|y<yF@ROFIPPsPYOArVv45x%M6yWL$tPdSPV%INnyC*_L>U
+zTViNn$#qFIqsodZ&Z+(?J9A(gR|iJ-y*MyRWvIr-1L~lEunka~kPWxdEA%}H^0rQ>
+zNj0rC^BLD_)G2xS)ssQu3EXBC<%{Y!Snr>?NDZ0aU=FQfDuGn7!9pDN>lrhgO*Z?r
+z9^9t;S`P6U7w|ffHpnC9D-jt4czDi9{qG>H5<{1ql_(Pw42f0w1Z&L9dgGH=*}X65
+zs9n?XyX7krYxJa_f5gdKu+J!8lc};bIIF)S!AT0f#{-&5?o-ZGr`qFSEAs*6G{_@;
+zkdMqOWuiOM1aGLF1LN2<isVxSw75SkM1TNKMzj={mnu+*prMw}=&0^!>?~UHE{lar
+zY;+wECL{EvpbkSB>3E1^99vdc-RNk}!Xq`_Z98z@AIC8ETCz7U%sDtDti{|6yjB^_
+zDx4MtE3NohLYt8{PXI^5I==S0!LIGmB>N`k%L8*a#$?$;&#Lpcj*=7lvT(><#E7ix
+z69r6FiCCg;NJAV1Q3QvFaN4Mk6Kjb)6CezbP<Fn;)JXeOfXl#Qynu|0>*75#o{-^n
+zGQG^YFh^T$xDe+zHs0q-6vl*|wEl#?G%IvwWLKQb>6G$i`7Odw)9DHUgKR@`zZazO
+z=eg10PVt*<FU?b;$A-F461uE|(vp^6Gqy}oQ9b1tJL=QG0WUh?A#%nT0sV6?lkEz|
+zxKa|z+}e1IcSOq@zyo2c;pPBQDqSUklT%!0c}X>}K`!&TC_Ww$U}QvJU~IIAkGVIr
+zUxgulY*A=&`J<Wh69-D6nN;0=sbL_Ql+x@XTkmr)N0;LBLaB37D0{FB(o-6R1dNng
+zNt_!qZBsXZOFnZVMWD=PF)2sE^AZNoGihkeTg5Vg^%SDx%}=C7GM8DA4vos%$C+|R
+z&uKEBe_`*KOX%`2+9fF|R({9FDf%Au77PL&4>2|hyii;IfXQMn?CqxBZ+%vpIo>Mg
+zL`(JMb{yB$!3`!IQJ-3ObfJ4vgYe+n6GLW82|0)&KMBLv^jrPr1WwKl3EVt=q16vx
+zgQ0rEEDnoV5U_$*RGx)a*FN^V13?owV^{^h`7Wjsx38V%6ArGZDrGT~zt;=Vf+0i>
+zqn-*efVR&?0^g0!fUB1XeL#*ORa8=+pW0*q#Wqa`F-})CynUS_H`WPn@Ktg&{`pIl
+zd!;vpE1Ip~v{#s;FNVF)27~#e5nmvlqmIkpXbunzlr@5!%WiAfyUiF7$s;4D6-)?d
+z8*AZ1W;|ah%^R5vBi5=<)e|<`s6*J}GpOhy39h377Z09k+Wdl!=AZ1vry3mQJme|M
+zj#d<{BEimwk=geuTkZ&S$X!!~0<4ZS28FeD9%_VKpZgX>Yg(-83bScw^&|2KX1Q{5
+zXXvaOjicu-jf{EGwX|sr10S^EXt7p!W6P_ozQa{L9p6U4KRlvUQP+9ck@btr9@!|c
+zjP3*+)y6l3O^Wu;(pL7q^-6az@PcFmg%mCe<5s1Up9lcKhNoJdNpw4}V@><zh~ElE
+ziE`}#dzWIy)@;teH_~}pz8U^=ol&5~_93#*;e|=E+IQkVV#aW%4kPPJu`h{~kfxu1
+zeWS|%dca?Ng)hDBuz-8(ibu@zj-crT&6^mnO=LlDdx*zdTGe@WLi&N<eO6)u>lwL}
+z3>LLCMTpK|Jl}Q;IkCNa@VsI>U+bhe_T33itX5^7wH;H_Cd+M-3+4%5G#u%mhl?+w
+z=Drr=GG51PC1RRWJh&>+#K{i}>!k@BUBU2|IPDoUl1vZcCoe){w4V(!kqB(CE|pjj
+zxxJ2@2*(l}LU@t^vyZ+(?2$dV8r|JG4^Nk9#wV&B*&WsHg#6=_VHA(QGA8ucVm6O~
+z0F%ZT(?G(Jmcx7zUUK4oaLW~)7n{L75%wSwwycYV?Bfj0Y>XrbR3W-57K_|ydz9}0
+z`;B-O8G!NyvSM!J^K8n0>ehK-&$%z`UC{uK34hF<?W8D2S^vFd5R+pMHEEHbf5+?^
+zLge%jdaxrV!j?a=qhOUUL)fYp;@PI8=~oI7XRVwqSHFYG&iC}4?po`czL|OCQEr|y
+z3(lFNM$%#K#MoS)6t`dlWWIL&1d!Jo-U?j^FfbM9f69tf|5sN03+6Ryt*T>d<2<a!
+zn<v%06jhmzES1cFVYf<I3SAOsOyueNNDiH@R&WVR8FNTqjj-yf`0jO>Gnv+TV`Hgj
+z)o7D*J9)4^mG%SCe_wV2gan5KI8n5;yjt@e|CV*;>+#Ch<pC>@!mp^izvhgvYupSh
+z!~4>DH52=rs>6gu7&c6Zei)(=!db4v;W$5}*vXs{hU^{%HgSG5cWjy67m6R+V>VQG
+zq7z1uM1;yK^?FmB&v44Y$(0uBF5kwVB<pDEXba&Qs!@<a^+;lEQh(ObeXhZ$hFGRn
+zgr)b)9>=62lIPg;{QTvVj>*0r-K$2sPsFPnW>icWlAHoH+C3t;cX@9|Mg&%qLt$At
+zGSM6>>;>09cpfZ^K?-90<<rImn$gSl-<u-z*FxlJlzK9)t=^I1r<IR<??14m+@r=J
+z2J?xeRLwCtj%7glztnElv1>Ew(;uA!6V9nZ%}`=1y!7$~n)@||#p(5VWF)09e1NcZ
+z)-1@`Z|-OGn}Qws%f%Zr-(tb;NNDsU_YvF|Yce`XbTJS}_Y%=~;?2-LMN#_5Xt=lF
+zq{|yYB>H0IN#+0${wZU2zb*v&6=gqC1@vXse6!4)ng+`m7a5=?UV0Lm_Qsz#MX`u7
+z<GpchVtlSEqfvJhKxD9-1Gv<iK|w7TT^Rhv{4UdSe@$#s;~b&PF;~9_zD_TyTE0>m
+z*o~z2xvgt-a!PhFbW}~RKb06SJJWPgyhjQmY@5GbPh*>{Ohg$7Fj99$)@_>+%9(&h
+z^(WTYi<K=ISNq|L-QpTlSyQd6;ZLl8c%5(O3a?Fo{*mC#*h=Mxsr}L<Boo-A>2JIr
+zFRSOpZp&ijn3P+WKm{`9!(rB{gm0S4&gyQXhq7E=Utv7-3lUYC$xainqC13Dm1Gv|
+zJxnr$tVoe0WKe0)@W5yGa7%qpHbZiNV=qNuRowIbfb%6U03yqWyST_*P?6I(T$D*L
+z1xC<6l2Vct1dIVq1<k}iEowQ%&~9EuvZfRjZ`6SKxj^2|ihT82Yv}nkd0pDHhUT2s
+z%^1**7gCFWGxmnLIF(^!Fg;QR1?gHQc)B^MJA{6ODAC4zHOiZR+@bV?1RO<#6I0;z
+zMNlw?reA0r1EMYcYKOzvYn?W=Cn!+kUH(DFsU1g_*_?ptIDdGJu`znyFOV7u>ydOO
+zd?K!Xt?rAk{2Ry7@}ZO3gs~NB-ssBH51p#&#SHRtAu~d`YF=8jsrpdk9ukO|V5C+L
+zJ|MgazX;h7cR-FYDlUMalxC+n*27_GW&+J1HGhU6Yqdez*M}?+#FEF*23J(#h;`@>
+z7nC!3`re;7zFi4FpeKQB^1GqbX2zw181}ns6a1wq8L}_U`#bNK3llpNsi{E3bU=o=
+z>6zu`P^XFO{U2EV*IMpg*6>^|Nu6PufEhW7z*6JuXkpP8t?rC7hrJWoE$zy#tXpYA
+zPvVY<;0n^)%X;f0_NrD4e{i-%>}_YSwP=44Ayi36@FVF&-_^HDZ|?PEJe|KMltb?q
+zZuUPu{Y-|z#!==CWh1=4`i>F?8zA*%ZDg_&bb6N0e;O;VUoB0Rgn^y3b9WRs^c??d
+zi<IkH586sTE}IkLwq(1yu3<{9l30-^T^713xuI3Rsr(15@<CO_{0z5Hq<K)Ol6crT
+zf9xiSIL_v)U@iC(+)E}eZT(`(8>T_33Q71GH}mAiE~j(H1}w8Q0QcL-Achaj>M^VC
+z9~8sNnbjeNnswCCh)+L{S0$GxY3Twcg2D;bbn-k<e%KUsa;CmjG30V~8=VSZJ#kb^
+zK})6A^gypNdy<2B29pJ0=u<veS1<X>nZHsT*cEz(@iTsV-))sSK2|i<sDFyz+<zCp
+zB}~n%z~&%F7bh!6J4Z`z>c9R_b98ibrDp#tqNk{V9A`u^{WJKSMTkmh8j{7krV|Tc
+zpFTrOF2|87BV;JU6eC`m;W6qjj&1(z5IOvsETk_C6;X7n8)HL;f>x;zk3LxE^XN^?
+zTE@kU-^0aMqQH^`c`8T?GF3QSBB06To9NAo$Iemro0VFkjy;qTs$O;N+qzdqq)#V`
+zX3OsbDas6$Q_ip(g>jp+#ZauV(}?Rnu#a|aS+0=UOf)YWIZ<Z%SFNDGC_-K~+BhI#
+zWPJOs_izO8Rwzm030_EE2X8QiQCZVgw?3OtxniqKp`1M0LA+WJBr0TcLnoB=rdBy(
+z4r?i8oRc)M953%BJ>(_%gyf88==7Lq_#OZ?<*J`-a%~r>S{noS*>KF4E);|_V^~e*
+zBn&7EaG|mH1>6elFB_8hh;;>A(lub0oi#mdtvp1snYXzRT=ix1E>&H&>t9O~yA%U2
+z{mLRZdHVWLdRNOjEM!UI&F<8!v5x>159XXZdSc}7ArmRjsN>&JTW+EEuHas!l_nl_
+zaS=RIMP+gmW@z)b&@D(RVU%{nt54o5T?!TBV^d$gh11esq6ZqA1Q4@3#k@@9I47Wq
+zlnQYef4@7}?LMkpNUBEq8s8=-A?JB#h;>Ie)&u5P$7H!#&`a3bdzRjq(pK4=?L%5<
+zz8`8c)mLz21y&t|V^^vVS-%%SvvvqQqcj()_yG6Q)yDQgLr9MW^zPF?xf<vHudDs#
+zXhmAqo<wuNfU4)-FTI};u_7xC1+$Y6q08qYM~Oe9szWlT>l>&dp^q-A<+`wv&I0y3
+z>*_=C^sa<WZLN_NmT2wm$a)!evB`XVlwL_aNGUDvjej80df7h5UvTYk_M_wM-K&Rd
+z?RA*_9%IT<vA4nTk!*)>4s}_6;!M_y!P#shx~tRJ=|yQtRhzU3$Ihz)=Be4INV6y0
+z%)QHWlelA*eKTkLZCZ*02)LEl3%)7a*+Ny`*=EsD;Z;x}N;+q*V1IUN5fY`9N^ZGM
+z92%_PO0d=}=y^gt9rMgbm)FV38Apv-YCSwB_vV&0PAg5q+M;tVt=_t@?FDH`OAOCV
+zZL~xZIJoCQ1La=oR{&1-320>r8i=t<tX?#thaTm)T@Rq;##olCxv@bgNnCH(%W21C
+z4<>n6s=wC3Y`r3lo8k1fyG?C3wR^LXzzclP;KnId=Q0~^M~5#aSe4YWM5#g)gC;-I
+zRJIU%1Z+ko#f-4fqKou##FVXMSk7t}zrzR=5Ohjv*s^%BZu=}jk&F=eIJPXJK!H3n
+zr5!friIboCr47wevxLcVsG#G^xPll$U529dnJBS2$;p^dE^vwHMEMA9y=-~%+}UDm
+zHej?(v)}%PqQbdS4LWbBRYS2DDBNP$L&A94X9#=r=B7t-*F6qsWI!MzqkO0vmr`pd
+z*JBg}#g5{!syE%$r94@nQ-5ci>;0_>AQ>0wOU>~<_Vh42*q6b&2TD3PMau~}l8S#%
+z0j%$Z196cMC3jfkUT+2jp$!m=e-He|MwHN&L71DX+^<S(2K4gC)z0N6tgrx~3~FAQ
+z1;Q?n!!4D!zM$mBC@1)QQK{c*;W257OT{O~+MqU+iL;-ozTwNR)l^p(|IB(sPy={(
+zNUC*VCPbO*)pT|s&eX<XeB9?!Ksm`)PF_KYm|u5r*NFuzcG!IvOqSj->Te|V1Yxg;
+z1KVE)S6Ms7$J_Bz7Ac)E@)?4uj8?Qkt!DB$cJauxvU-^8h?I6%I7b{1TJ1G=9%lk;
+z4PT<|%nMKaIr63~a`3$6a;<4_B=qap)UJ1&<`ajfdgq0aCDbc=uSdXdRbY=S83ST1
+zk(f#ObeO#r*MqDYqs-8>1C#GEBlj*)^+0S`#;}7Gy5AoT637F@`lA94z@X(hFs(6W
+z=^5{5^XGznQ`tqU_Gd0k<)IG7i44k%{9S^C&^2wA*u(Ka9vc_1e^&{3kfDMjj#wyb
+zPJyGYDwy|^{CW-cLBSV6l(qEb^RECLVqZ!VN3O;#E2SgA^zu+ZTf)1%NY&X{$2VD(
+z<EJv6O=q5W`qYS=izV%ASj%8CpB#`|zd~@4M_g$8o>h_2D$@dgGcwuGKth!oQ;hpf
+zjO4DPW=D)?`Z+p&09j87U&#h1Zq7C;Pb@r3uRuQ+Ek|cma#f7A?v)>-Jv~eIcQbYY
+zM#Ug@87?NvLkG(N3}qK@ovJ=QHr?rm<}uOTId8KOPxW-`E22J{bqni}X_5!r;xA<%
+zYj!sA602e0Up;Ga))ZlCp|AORD5GoDV|pCQ3|j-2v0EQoVDT;ZGeZuO$gc2_y2w-V
+zbK6+k^Jg!3Uc4HG%IFQoT?;CAj80)E>nJP{ouvmw3}&QQ&%Qzhqr_x3+$2F68v47W
+z@6G`MY+-MSJphB%i?N@^Cjkzb;>k>_y%!1#OTr=g#WhEi@F*ScAKv0%tmT^?7n}Ol
+zpf%5Q2wJP409O<W7T~_Ig1*tAAtz-Q7h26Td(3a>Q~S1eNwnMrC$Djbwaa;ew!7zL
+z(U>^-7Vt;oI>JGMI|&LOM)S2z2r&RzcN1N~tB9U{VPrwJ7^-WAc~#azOATMJxxV=<
+zNz@Zm^sD&p2a{1-yJz+wpqo97&Be7g7;L{sSefWd-Ymt($i;{||HQIQV6;2L6UtJc
+zDfXFzhe6i9HJXpkD@LCJVaq+hPgY|kItgW3)(?Sh`z6XY>gLkM-pfD(jC|4%1?qEt
+z)r50+S9+Sv!l&Eo?5b}}hBkT0sKgExw`YN&wiAQfncP}i>~c~UOJ&1DoK}FWz0$WH
+zc*?WneAf-}As07nyD_1pyNmjk7j|e6@x48XnIQMipdLZ1&><l)V&T47k?8LL*>r9H
+zCj|krhnP0j3tC-$A^3Y{PN|%)KgEaz2Mnp)9}-gn<=TIEOkFFPa(!w*SRgaY{nF_M
+z&+U)0R;iD<j*}2m0ekqoP)*Y7i*cS|YMcXRqX<XGkwO55rJoNTS$z4*carS~3XuW2
+zo9SzA$uUc3(u{8=f>AHxJ;-mqW8t4$Hay_}OqDh89W=v_Rdw+nt7_)|C{=1Zx|shH
+zjQw?rGJ^+&h7D7eZs12OI5hM|Dbr9FzMd*PHzAVq%Q#h93OiBc6ihkK@nXk{79m(y
+zyjL9%Wa5#IAjA0L&T+lsde&;(<$n)nf^P~Bk0YGyr)ZjPs-7W&Plbg>tvr~Zk%&q&
+zoy0ukrA;O`S1TP!(R=BU|E#@NrE<>LJJodIheWA+-g~{I%K<Hm4sOh1rZJ~$It?-S
+zdQv|!*Hk*-q9_2&=v5h~SuQoIAIrNoW5G39cA8^HY=zBvLm5j)4N$f{k+_gP*C-Wn
+zETSAq|9S;BG|MRTd-jo8{j;qI9wu8d^U%wMR?5TmiXmY2oz8m>cG5lh5aVQ3Z0tG5
+zwtUCimR&;Q7&V5`P>PJOa80si=Ww6r(o|&;+u#$9A<eJf!_}ter`a2;mXwlL$S{1T
+z-K1D)%tcfa5+us(PW>Fd+Co}mai^xT2@L%z+%6X+KkIIhDs<h=It2qQuD}*KN25Mo
+zeKl9wzC(-n@^VSO^qgu3_XBt<9l=@~$HR`ZJNL{j$OyfLKHMsWM3|vxJ@47h$5np-
+z&H!`Gp&Tm(-x1Z(Xl9XH;~JwD&^K8;g#E(%SyLIaA$u)iapg}%Oo{?S;<HR^-O~5m
+z4MviQyrMa>Ct-MNP?Vzeb?B0lldXN@U#)fb-met)DZw_zow`^0A^!9%CZDoUm`4zn
+z_(u>%_n&yyUrv>!b*GIjgYyG2KU_B#p;__Kvtco!O6_f&iawHF?&}7KO;0DpTo#W<
+zaCsFC=Psb@u6e<=yw+uDCdc=d_v@una9up6*%1He@u=VR+P70)&rfHs$nKF%2)eBH
+zO%{YF@LM&J?FWY!PJ`*AFLINy^UxtIPgnO%_kneWf*qriX>5-B3&BQcZ9yUgfMr{+
+z@OCL%NqHHkH)8rbN>YmB?8ow>sc8^g1`_>Rkc8sm`gqMNhMM4Ktf=Aox(B{A2OqXR
+z*NkNCF2A>IN&H~<49tif^hsQGJZu`jjFv@n10V<xipgpyAisoX<vdnM#ajNV%2AlE
+z@nWiBxtnvLcXCX4Lf3+?#o@a_|5$jF+uMqYEDf@&O<lA*G~(_a_v5O1kOs7M(1~Jd
+zTCZY(0KH-%mW|k&bf$%<3YE!WgCJJjL!AHkE|bT#s_dG6yaPAS#l^#Dr#Be_*L$I#
+z7T$orlXxU+R3pte{=T=c-<5(jQiC;-FVD2QTP{psB~b2*pB&D|L?Z<>il<=>fXAN9
+zw5ezs*o2cX+ma6x)VjB@2|B=^ra3ik%u=}_9A`I34w%}?=5XLo>2M0`*EA0z(ec(3
+z(AKw!0f9LsOHbbRxM%iz7mc76LNx>ItPSxy$nVo55uA-=P$USAxSW8j2?6?QJ(EZB
+zU85v-O(q1kHH)N4pQKX-Bzh5~<1Hd~<#6(3N9yPdHz7}Y%_$T48)cehdGsbfe^^g8
+zz;rOQuti`v($<?<BCIyUsU{%k<(pE)F;&vK?^w7LDk>t<7;aENtLDh`tF+tt8g!)g
+z(GZMg&`aH`<%0V<oFdIiPTbrc)Lu>05=$ILEL8biV<vr`m;~EP0(lRi*D2qSZp@w`
+zEoKV@w)X*XWT?zmF@1qR^Z_!<Dnz{-Nl=5NrqvWE{CkIjuUmRWLQMAzB1e<5j^iwC
+zLY4Hl!x?&{k&2~x%-0Y?sTDq#w15o6qKfv401JX~9)4UjOTTTHkj?YYc0q%NwKy-v
+zOlSwju9Tj)Rx@QqqMrEgNv~$BRT11)y(S+;>DS5av8c(Gy|~~c#4DwJL0TwJlM;m$
+zhT?w;meNTKBS&a!jH4s8eYeQhV2>(9!s%sPmPCIN_bEwDx^NJa!$6*^IO({tR}T=?
+zhnuj{=ZhgSd0@gq^q~M#A_zfb`hs0#>bxvy;+%gq+?IaXun^k>Y;#aB_L)DM4m`;{
+zqa7RY9eeeTv2=Wlz!NnVX$#1J&uE1G)gB>J@2c-1qq5yDhMUN8X2sdXqg2u|y1nXr
+z1|0)d%u~!WMhne&=D@Ka82cJz%a?$MMMC0PM2q%<jo3Cy2<^qx$*K>->ciK5J_+45
+zc~&;HR39Og>ZsdQFH{n*jLzbN_M|1(A>5h+MghdOQ;CYLvYpqy`>z5GyU!MugAn-&
+zePjgB@w3}eITyY0O9I{k1Hyk?Cjm|9Uc%MXggZRE^LisKa85erG&(J?J5D)2yn2cY
+zP^#WIz7)k})o^D2Ml^cY;<lI2LuwNg0#{t&jq3-mhvvuUogew8o{1ofv?aWPDOJTD
+zV%MS7uYt>ZW*2cppB80?D7=DBK{}K2NgH%pqQ!r>c86%e<FhVhqPpBi969SiafVHA
+zN~&bv^ptE`7Who;t#;2dhi%k!B5G95%eHTc+0cR;lyyuR?Bv&uuc6*HT?I{{x9it8
+zSTD>bUi}QP3MN2yz+*#274WAjm-X)gth%*>r5#x1k?%k);ppz*1~%6Kd%69yl@g<|
+z>@p*ZDV)Sd?>x{$y~1<Mf(g)3ifDoJz^_M@lkMIJ4UB0OVy`W>d;a+YO-!rsMIBkK
+z-&0l%nxIw0NK28(d>M3P9FsyuIbq?|l6Fg_>pP5xE_k*mUx|H*t}vWI7!S4uRrQ8K
+zR$^YS%6rikrG9lZ<EjYy;W0##q9XkiWw%qDUi8(={1rJDM!HMJV)h6MRO?t%Cy1HY
+zf|I2FY{vA3pnF*%Rq}a`w9$@6NVwW_pH3)6Slb4J@<Tsc8tcP{l6(mUJ*jpJ(@@jA
+z@K&Br;zyJECssgyCb1oBRuvje46p*D@SQa)s3duJAxss4#lX`xWYezmzS)bK*titJ
+zd8Xbkbw|YS(Xc0|?;z!R+|GYx!Yc7fFoK}!l9AcFnEi7=Y!2Hv+eVp(3@5cn16RNR
+zD_+1ZUxWnmY01$5+m^pPwU#=_`|bxDN9qP&FmdlGWY(C5BqK%f{UBc~l``@?nl6FP
+z5L;0<`)h`}#NilwTZvSN*(UWML#72^cD$z~xp6tffn&$VrIA>FihXpWGR&2@Yts|b
+zyWTo3uW<8&(o`j|!O|wjw|o~M!Dw8!H_aE9ABIZ&DmYcJZtR&^fBaOBJ+3zz&1zy9
+ze@ae$*<)5|WE*6U8v$UyP=X=><qXj^3TW?Rx%lRf2_?95T9}fWaq=b*S>P9SuaXT;
+z8??YWxD_JSbqZ>{Pd%kVagx)a^jT$As;^q8mojJ%!sy%=d2k|_lYs+UR2Q%%Zf3UO
+zm5gF^l?pcg*p`C3)@Gn|c+KnAa^+KKADpq92_Rqh{QOpuF6yPdXnS|U=(x=Z44?^}
+zgpy0|?IBNvs{&c73X=ibX%yD{_cUhh^HCDBq#;}tckDI;@N)je+JSZ-qmR81xs>o_
+zyJV*UZ(}T8nYxfvvVA4g%417k>>l_0P-%9IdotCKR}HiwFXXZ_ps|jCPSlIqIkBPJ
+z!Ms6^oqD0I)7yzg>=hLB;|+D(_wZi81EqRPGo+vl@#xYUSYp{NvqfFpU1mnNkt<n&
+zb9+N-5Jdwyx>WOZl;-aOf;-L$dGhMHGjrFcc=^5{yt=Osiduf{S*wga3`}?B%%Lc*
+z!Lh7~CaQHHWGd}TXS6}c5-O4Flu#pUo1oEK@4u1xxqUHS85+KP#75YNf7-s!|MTtp
+zU(j2_{*l0h8Gt7r*Hog(TuL5kA7tyze{N{2D2t6dqmje|x@l=J^YvNn^~E~ZK0u_f
+z*}^!NDRZ@an#$AYP{--&$~hq-$m#haAmBT?32G6}09zGBu^Fs$5Y3={hKn+fp!t$m
+z5>6V_W-6$aM84H_Mm_2nDylfdf@~fwz8mAm3eqoc(*0tn&`32ZNAenzZC9!j((n}J
+zI|GTpI5M?SIN#S^VFX>v_^ENUZ3VePXR%%>67?49n#r6cmvpf=$&Oba2FUb>Kj$DF
+z6MVOu@ERsL__%K<S}s@gkf&iq%@zYhd*g1<qZtIQ?)_RzqrRx!M5S*LGf{Vta@pax
+zh@7naR)FMYbc}ZHN)Yzja80H>j%NDJoW9)Xb{m990MALC{O-))$tqRX)@6Fnb1ows
+zLP8hVFs#K-yh(mz7b=RhwEzhTF&Qi-*w!C5ax^Cr6Q4)lPTq*JD2JSN(DaAVE#j7<
+zpGi+}TJb359+h|r;p<k0Nz}5a@Ith{jAkKx^(Obrqd1=?aAuS*;Np~wPRYW%rhLrd
+znjxnwtzR)EO<ql^`qPkPeJ>4y9ZJV;0d>mAQu)jK3fskWo2Ljpv~GVRJVhNvYo$|O
+zX;RyP+6RyaD1I0I_G&l~jkJX8AqK8F_62FvfR}QQ`2>Rg1ZFSak%99rYAB4t^F+BI
+zvrN{i0BH;EkVPtkJDeUn=>vAC?kIUU|IVV`4zJY8VNewXX^_$@36GK%H6iir>n$v3
+zZ0+p@9PKzE8{efz-x2z$^eriAO*Z&}YZ+rP-ST^cJKoeS+E2fY_Hef{e8lxH|Hw}I
+zTh85YX-5(4VCiP{m&?Ye|5YtMZCw5+{sa|?9v<#Eyza(c%`9INwlGi*%gm3k$*kQi
+z)!L(k{-GC<>>le@99!{nb=^GLa~ULB*$48lI2}!MJrlkjk24-zhY{-Og}a?}q)6<8
+zmjpr^wd=i;1l>(Xpj62<6-(A9sNiEzy3o9LaTW=S{(EERuu2X|veselIN(6tu5duN
+z{gCEZ6~TmN<Cc#D-8rTLWh|V8nmfM$9N@t2bQX7O9oL9Gh#G+zK%4L$vv*P#M#8{G
+z6P4k%zSSL-3Xq1qlAfGD0Pc69%I@-%oN3Xci61BptEC=rPBR^^{^C!;Uv#Y`H&)>h
+zww1C4fBpSioeH<QWd!~EOf=3>yU@!F#g{1B1OwOJ63GoNE#AB70&o3#Q!apbzE;yA
+z%t5A#h%_JAqOaQOBzltFQiA1D3~Acr?Y<bw2|i6Oomtozn^e+p8*%N6BqAtFYJkG(
+zK^BV7$I7o_!j1syd;6kWFXonR2DZo0Ob^=*2jfc^J2f23J_Q(RSn4oF5+SejCBh5F
+zo28llpbpR`*@qy_>@zmJCn<O*0f{TYMhi0JtuW9m$`!C$wc?I?b#zf3wHywbdivwj
+z?8lF%*-oQmQb-K)2E&oIk_j9J>hfMRa+FAk6ifC<sGdN)A50dg*TCY5aD)yLHfR~|
+z9j0H8tRV~ps0YS8IM(?l-hp-%1_jh}Nn0aubD(BxBCVnH)PLitblF70-zF2G_>S9K
+z{Y9q5EgCsDreYm6M=$_3UF>p(PmGjqXddU&hsdDsk^}iN1U-%DE~Kbg-dKyL{3w@u
+zPEnOuOUg4t_AgsPe7yo+um5!A`%a8@_eWPYfcsMjrucIR{x2WaG*l<jBnUvK=Kr=p
+z%Z_shZBmQm$_s<nF96Z+)^ibv;0((&G%2_!HnFs~Eb1IOo?|#2p>cjK=QWK74%$8h
+zH~)Yg1d<Gjt=A)miI<#MjC)VGUVZmlbLHtGy}#rPWUmaL3f4l;fqelBxEQ=`ZnHSl
+z(#<e_#T>~ZVX{yI@C?o4PSg8@#NnpRbPHi~e{24tR#BhTItrr6(;sZ~_G%|g(}PJY
+z6c}7wLt3?5RATBx&+#4zxibGjKahVE59VnkmaHs$NU?7xK4WX}w&9*<Yh)js%J~#i
+zP9#k<?$W@t-^~wUYEu7r33{i4m9EQ#qM#z*zXYi<u&--1K}repoyW8&8;+MP{wxzv
+zG-3zGIPU7k*b*28n0jN(c~d^%`MyE~Uz+%ANTAJ1Fiqk4h+iA7ffxqZvE}`g;j-zz
+z7lV9Nt8#*ma|%@%d6>xXZUf5G>is$X+FhR~sMA|*!2tjj(UD~l-~BtCq&ngdz`K$~
+zw#vkXX&0A|^PtUI%peE`&Pq4vAc@d>+OnR(wD1CJa1g~o&S;AcxAf(3BZui5Nle|(
+zbNg<D&A8DU=p@7!AP{c_o!;6gpC;1F=xD-|Y?GGTHVJOid1mcoXhaa(06UGZ(;HKf
+zv{&uv_1}2O7Ax&6iLY^X%&*@1l;I4}eQ+IROzpjAid(KVVTu)k0bp?m3Ha^B&Yw1>
+zxeOOu@QHx;{XklMF@;bHC@(X+_OcHCcp{g@`HO@+f=_EI0aOLYOvy^CiFOo?qfQo6
+zb5X_<hZ$p{n`LkF7u?X6%Uvo-jO2Phx_n_>i~pE!=o%^6!1bC$la0LbbsWE{yJgsD
+zPKV!6yw8ZzHGrL-f8^PCs9ZIi>NBf`$V}3iUQE1wCfXdl+bK@~AP1{WHZkGy`XpGm
+z1iqJY?1>|15GK?q2OyhrlBk=yGv<HZC~5VkuCpd4H9SAmW5W!%F0y4ie<*vrX?Xa)
+zz|dg$2HAKVZnm3r&2nMD(ZxMx6W<D0^;uX2E6qefpb+8c=3FMtJPm^Jv^ju$F<h*l
+zGR^r%%Y*O`aBpIVaVVHj(fp8LO}dSnWT}UIQx)U-mim;E__I^E@fP1^Y53D1w^HHD
+zXg|e*iv}MJm=G@7U6t>51jg##4=l7tsYZ)p*PGBo-&*`tG0CqLD-sWeTHn9BNL79?
+z%rUqw`ypVVmE+r|V8IzNok>F*&ah=~Gm2#4jM!y{^J>aH&LmUnpw81Ivdk^0oo%dY
+zo3vd_+aZlP9P>^)AnF@^%u~1NQLMdv;cnRQfdq?M9mUpUE8A~G_hb#!HCqWoHS%D*
+z4oQ(geCm+U!Hd8jUZl?ilp|&syd^7~69tA4(L8?qqw)30-<A>aF`}UU1K2%*MS=O>
+z3Hgtq<u~~k=l(Bx{u5Xnm|u+c-wE_T3HrZ;>GASkQ-7oDt0??h{O^eNzcds*UjCxp
+z|C;r8#QR^fMt+<18x8-zoBcbP`6np&CAW{4|6KH6)BhJ*{?A+a{bBr02Kz~b{w0%-
+zkowPBf1^eJyV~D53RJ&zK3;u#e20Hj`&SzHcZI*7ME|5V{E}kKzft&~5FP$~iQhZ;
+zKaaG32^RMM=MsN^55G5Ze;x$<5+TC>WPxAD0{?FM?;VVvjo@DbCH@aI|Gl}t*Hu58
+zAHU@KF_Zs~claA7{hL<Ezgzq}`2AU${gNh{|5*9o+x<Hj`R^OW;qm96?EW1~|GUAz
+l2cw@r=9ln4hK)aH{il)ekB37rFc^=Y?#GxG_m3y~{{ZJ_BL)Bf
+
+literal 0
+HcmV?d00001
+
