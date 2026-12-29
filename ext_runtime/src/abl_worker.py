@@ -519,7 +519,8 @@ def _extract_pages_from_sqlite_con(con: sqlite3.Connection, source_label: str):
         if pid not in seq_map:
             continue
         obj = _loads(raw_props) if raw_props else {}
-        nodes[nid] = (pid, parent_id, obj)
+        # Release unused JSON metadata as soon as each row is decoded.
+        nodes[nid] = (parent_id, obj.get("_type") == "footnote", obj.get("Content"))
         groups[pid].append(nid)
 
     pages = []
@@ -528,9 +529,8 @@ def _extract_pages_from_sqlite_con(con: sqlite3.Connection, source_label: str):
         pdf_pno = int(num) if (num is not None and int(num) > 0) else seq_no
         body, foot = [], []
         for nid in groups[pid]:
-            _, parent_id, obj = nodes[nid]
-            content_txt = obj.get("Content")
-            if content_txt is None or obj.get("_type") == "footnote":
+            parent_id, is_marker, content_txt = nodes[nid]
+            if content_txt is None or is_marker:
                 continue
             is_foot = False
             if parent_id is not None:
@@ -541,10 +541,10 @@ def _extract_pages_from_sqlite_con(con: sqlite3.Connection, source_label: str):
                     anc = nodes.get(cur_p)
                     if not anc:
                         break
-                    if anc[2].get("_type") == "footnote":
+                    if anc[1]:
                         is_foot = True
                         break
-                    cur_p = anc[1]
+                    cur_p = anc[0]
             (foot if is_foot else body).append(str(content_txt))
         lbl_str = str(label if (label is not None and str(label).strip()) else (num or seq_no)).strip()
         pages.append((seq_no, pdf_pno, lbl_str, "\n".join(body), "\n".join(foot)))

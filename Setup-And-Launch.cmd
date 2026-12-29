@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 echo ============================================================
-echo   المكتبة الشاملة المطورة 3.0 - التجهيز والتشغيل التلقائي
+echo   المكتبة الشاملة المطورة 3.1 - التجهيز والتشغيل التلقائي
 echo ============================================================
 echo.
 
@@ -28,18 +28,18 @@ for %%D in ("%~dp0." "%DL_DIR%") do (
     )
 )
 
-REM 2. Create Desktop shortcut for v3.0
-echo [*] جاري إنشاء اختصار المكتبة الشاملة المطورة 3.0 على سطح المكتب...
+REM 2. Create Desktop shortcut for v3.1
+echo [*] جاري إنشاء اختصار المكتبة الشاملة المطورة 3.1 على سطح المكتب...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ws = New-Object -ComObject WScript.Shell; " ^
   "$desk = [Environment]::GetFolderPath('Desktop'); " ^
-  "$sc = $ws.CreateShortcut((Join-Path $desk 'المكتبة الشاملة المطورة 3.0.lnk')); " ^
+  "$sc = $ws.CreateShortcut((Join-Path $desk 'المكتبة الشاملة المطورة 3.1.lnk')); " ^
   "$sc.TargetPath = '%~dp0shamela.exe'; " ^
   "$sc.WorkingDirectory = '%~dp0'; " ^
   "$sc.IconLocation = '%~dp0shamela.exe,0'; " ^
-  "$sc.Description = 'المكتبة الشاملة المطورة 3.0 — تنزيل وفهرسة متعددة الـ JVM فائقة السرعة + إدارة القرص + البحث بالمعنى داخل الكتاب + OCR Pro + MCP'; " ^
+  "$sc.Description = 'المكتبة الشاملة المطورة 3.1 — تنزيل وفهرسة متعددة الـ JVM فائقة السرعة + إدارة القرص + البحث بالمعنى داخل الكتاب + OCR Pro + MCP'; " ^
   "$sc.Save()"
 
-echo [*] جاري تشغيل المكتبة الشاملة المطورة 3.0...
+echo [*] جاري تشغيل المكتبة الشاملة المطورة 3.1...
 start "" "%~dp0shamela.exe"
 exit /b 0

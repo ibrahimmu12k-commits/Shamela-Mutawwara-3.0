@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Ultra-Fast Persistent Multi-JVM Sharded Downloader & Native Lucene 10.6.1 Indexer (v3.0).
+"""Ultra-Fast Persistent Multi-JVM Sharded Downloader & Native Lucene 10.6.1 Indexer (v3.1).
 
 Runs in ext_runtime (Python 3.12 + zstandard + JPype).
 Architecture:
   - Spawns N persistent shard worker processes (default min(6, cpu_count//2)), each hosting
-    its own warm JVM with Shamela's 100%-exact CustomAnalyzer + MorphologyAnalyzer + BookLengths.
+    its own warm JVM with Shamela's position-compatible text, morphology and length indexing.
   - Zero GIL contention, zero MemoryStemStore synchronized lock contention across shards.
   - Processes books in continuous rolling waves (default 60 books/wave) without ever restarting JVMs.
   - Inside each shard: concurrent Keep-Alive HTTP/1.1 downloads + in-RAM zstd/SQLite extraction
@@ -115,9 +115,9 @@ def _tokenize_str(jpype, text, analyzer):
 
 
 def _build_exact_shamela_wrapper(jpype):
-    """Build 100% byte-identical PerFieldAnalyzerWrapper to Shamela's engine.Analyzer.wrapper('page')."""
+    """Use the 3.0 rules for positions-only indexing; never for highlighting."""
     CustomAnalyzer = jpype.JClass("ws.shamela.CustomAnalyzer")
-    MorphologyAnalyzer = jpype.JClass("ws.shamela.MorphologyAnalyzer")
+    MorphologyAnalyzer = jpype.JClass("shamela.download.CachedMorphology")
     MemoryStemStore = jpype.JClass("ws.shamela.MemoryStemStore")
     PerFieldAnalyzerWrapper = jpype.JClass("org.apache.lucene.analysis.miscellaneous.PerFieldAnalyzerWrapper")
     WhitespaceAnalyzer = jpype.JClass("org.apache.lucene.analysis.core.WhitespaceAnalyzer")
@@ -145,13 +145,13 @@ def _build_exact_shamela_wrapper(jpype):
             syn_dict[k_toks[0]] = "\x00".join(v_toks)
     base_an.close()
 
-    shamela_an = CustomAnalyzer("letter", cf_set, _jlset(jpype, [_jmap(jpype, syn_dict)]))
+    shamela_an = jpype.JClass("shamela.download.BulkAnalyzer")("letter", cf_set, _jlset(jpype, [_jmap(jpype, syn_dict)]))
     white_an = WhitespaceAnalyzer()
 
     # 3. Exact MorphologyAnalyzer(basicMap, MemoryStemStore, remove_tashkeel=True)
-    basic_set = _jlset(jpype, [_jmap(jpype, _BASIC_CHAR_MAP)])
+    basic_set = _jlset(jpype, [_jmap(jpype, _DIACRITICS_MAP), _jmap(jpype, _BASIC_CHAR_MAP)])
     stem_store = MemoryStemStore(120000)
-    morph_an = MorphologyAnalyzer(basic_set, stem_store, True)
+    morph_an = MorphologyAnalyzer(basic_set, stem_store)
 
     fmap = jpype.JClass("java.util.HashMap")()
     for f in ("body", "foot", "comment", "hint", "content", "name", "quote", "single", "double", "author"):
@@ -175,8 +175,9 @@ def _start_worker_jvm(home: Path, heap_mb: int = 512):
     jpype.startJVM(
         str(jvm_dll),
         "--add-modules=jdk.incubator.vector",
+        "-XX:ActiveProcessorCount=2",  # limit competing compiler and GC threads per JVM
         f"-Xmx{heap_mb}m",
-        classpath=[str(l_subdirs[-1] / "*")],
+        classpath=[str(l_subdirs[-1] / "*"), str(THIS_DIR / "shamela-fast.jar")],
         convertStrings=True,
     )
     return jpype
@@ -210,7 +211,7 @@ def _shard_worker_loop(
         Lucene104Codec = jpype.JClass("org.apache.lucene.codecs.lucene104.Lucene104Codec")
         Mode = jpype.JClass("org.apache.lucene.codecs.lucene104.Lucene104Codec$Mode")
         Paths = jpype.JClass("java.nio.file.Paths")
-        BookLengths = jpype.JClass("ws.shamela.BookLengths")
+        SinglePass = jpype.JClass("shamela.download.SinglePass")
         Document = jpype.JClass("org.apache.lucene.document.Document")
         JField = jpype.JClass("org.apache.lucene.document.Field")
         JFieldType = jpype.JClass("org.apache.lucene.document.FieldType")
@@ -236,7 +237,9 @@ def _shard_worker_loop(
         ft_ana = _make_ft(False, True, IndexOptions.DOCS_AND_FREQS_AND_POSITIONS)
 
         http_pool = abl_worker.KeepAliveHttpsPool(max_idle=16)
-        dl_pool = ThreadPoolExecutor(max_workers=8)
+        # Coordinators waiting on volumes must not occupy the network threads.
+        dl_pool = ThreadPoolExecutor(max_workers=6)
+        volume_pool = ThreadPoolExecutor(max_workers=8)
         _findall_digits = _DIGITS_RE.findall
 
         resp_q.put({"type": "worker_ready", "shard": shard_idx})
@@ -268,13 +271,13 @@ def _shard_worker_loop(
                 sub_pdf = {}
                 if need_text:
                     for vi, sid, plbl, _ in vols:
-                        sub_text[dl_pool.submit(
+                        sub_text[volume_pool.submit(
                             abl_worker.fetch_and_extract_single_volume,
                             int(sid), str(plbl), cache_dir, abl_src, stop_ev, http_pool
                         )] = int(vi)
                 if need_pdf:
                     for vi, sid, plbl, psz in pdf_vols:
-                        sub_pdf[dl_pool.submit(
+                        sub_pdf[volume_pool.submit(
                             abl_worker.fetch_single_volume_pdf,
                             int(sid), int(vi), str(plbl), int(psz), staging_pdf_dir, abl_src, stop_ev, http_pool
                         )] = int(vi)
@@ -373,11 +376,14 @@ def _shard_worker_loop(
             finally:
                 con.close()
 
-            for _ in range(5):
+            for attempt in range(5):
                 try:
                     os.replace(str(tmp_bdb), str(target_book_db))
                     break
                 except OSError:
+                    if attempt == 4:
+                        tmp_bdb.unlink(missing_ok=True)
+                        raise
                     time.sleep(0.1)
 
             return {
@@ -436,23 +442,27 @@ def _shard_worker_loop(
                 # Submit downloads concurrently; index each book the millisecond its download completes!
                 in_flight = {}
                 t_idx_next = 0
-                max_dl_ahead = 6
+                def fill_queue():
+                    nonlocal t_idx_next
+                    # Avoid buffering several encyclopedias in one JVM's Python process.
+                    pages = sum(t["estimated_pages"] for t in in_flight.values())
+                    while t_idx_next < len(tasks) and len(in_flight) < 6 and not _is_stopped():
+                        task = tasks[t_idx_next]
+                        if in_flight and pages + task["estimated_pages"] > 5000:
+                            break
+                        t_idx_next += 1
+                        pages += task["estimated_pages"]
+                        in_flight[dl_pool.submit(_download_one_work, task, stop_ev)] = task
 
-                while t_idx_next < len(tasks) and len(in_flight) < max_dl_ahead and not _is_stopped():
-                    ti = tasks[t_idx_next]
-                    t_idx_next += 1
-                    in_flight[dl_pool.submit(_download_one_work, ti, stop_ev)] = ti
-
+                fill_queue()
                 while in_flight:
                     if _is_stopped():
                         stop_ev.set()
-                    done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    done_set, _ = wait(in_flight.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
                     for fut in done_set:
                         ti = in_flight.pop(fut)
-                        if t_idx_next < len(tasks) and not _is_stopped():
-                            nti = tasks[t_idx_next]
-                            t_idx_next += 1
-                            in_flight[dl_pool.submit(_download_one_work, nti, stop_ev)] = nti
+                        if not stop_ev.is_set():
+                            fill_queue()
                         try:
                             res = fut.result()
                         except InterruptedError:
@@ -525,8 +535,7 @@ def _shard_worker_loop(
                                     if fnums:
                                         p_doc.add(JField("n_foot", " ".join(fnums), ft_ana))
 
-                                BookLengths.add(p_doc, wrapper, True)
-                                pw.addDocument(p_doc)
+                                SinglePass.write(pw, p_doc, True)
                                 has_page_docs = True
 
                             t_doc = Document()
@@ -567,8 +576,7 @@ def _shard_worker_loop(
                                 tnums = _findall_digits(t_str)
                                 if tnums:
                                     t_doc.add(JField("n_body", " ".join(tnums), ft_ana))
-                                BookLengths.add(t_doc, wrapper, False)
-                                tw.addDocument(t_doc)
+                                SinglePass.write(tw, t_doc, False)
                                 has_title_docs = True
 
                             completed_items.append({
@@ -616,9 +624,21 @@ def _shard_worker_loop(
             })
 
         dl_pool.shutdown(wait=True)
+        volume_pool.shutdown(wait=True)
         http_pool.close_all()
     except Exception:
         resp_q.put({"type": "worker_fatal", "shard": shard_idx, "error": traceback.format_exc()})
+
+
+def _balance_wave(tasks, n_shards):
+    """Longest estimated work first, without moving books across commit boundaries."""
+    buckets = [[] for _ in range(n_shards)]
+    loads = [0] * n_shards
+    for task in sorted(tasks, key=lambda t: t["weight"], reverse=True):
+        idx = min(range(n_shards), key=loads.__getitem__)
+        buckets[idx].append(task)
+        loads[idx] += task["weight"]
+    return buckets
 
 
 def run_sharded_download(
@@ -691,12 +711,18 @@ def run_sharded_download(
         for r in target_rows:
             bid = int(r[0])
             vols = bcon.execute(
-                "SELECT vol_index, sid, part_label, pdf_size FROM work_volumes WHERE bid = ? ORDER BY vol_index",
+                "SELECT vol_index, sid, part_label, pdf_size, page_count, zstd_size FROM work_volumes WHERE bid = ? ORDER BY vol_index",
                 (bid,),
             ).fetchall()
             if not vols:
                 continue
+            # Compressed bytes proxy text density. Pages include per-document costs.
+            pages = sum(max(0, int(v[4] or 0)) for v in vols) if not r[3] else 0
+            size = sum(max(0, int(v[5] or 0)) for v in vols) if not r[3] else 0
+            pdf_size = sum(int(v[3] or 0) for v in vols) if with_pdf and not r[4] else 0
             all_tasks.append({
+                "estimated_pages": pages,
+                "weight": 1 + pages + size // 768 + pdf_size // 16384,
                 "bid": bid,
                 "title": r[1] or "",
                 "volumes_count": int(r[2] or 1),
@@ -716,7 +742,7 @@ def run_sharded_download(
         return
 
     cpu_cnt = os.cpu_count() or 4
-    n_shards = max(2, min(int(num_shards), total_works, max(2, cpu_cnt - 2)))
+    n_shards = max(1, min(int(num_shards), total_works, max(2, cpu_cnt - 2)))
     ctx = mp.get_context("spawn")
     cmd_qs = [ctx.Queue() for _ in range(n_shards)]
     resp_q = ctx.Queue()
@@ -731,6 +757,15 @@ def run_sharded_download(
         procs.append(p)
 
     stop_p = Path(stop_file) if stop_file else None
+    def next_response():
+        while True:
+            try:
+                return resp_q.get(timeout=1)
+            except queue.Empty:
+                for proc in procs:
+                    if proc.exitcode is not None:
+                        raise RuntimeError(f"توقف عامل الفهرسة قبل إنهاء الدفعة ({proc.exitcode})")
+
     installed_total = 0
     failed_all = []
 
@@ -738,7 +773,7 @@ def run_sharded_download(
         # Wait for all persistent shard JVMs to initialize (~0.5s parallel)
         ready_cnt = 0
         while ready_cnt < n_shards:
-            ev = resp_q.get()
+            ev = next_response()
             if ev["type"] == "worker_ready":
                 ready_cnt += 1
             elif ev["type"] == "worker_fatal":
@@ -756,11 +791,8 @@ def run_sharded_download(
             wave_dir = shards_root / wave_id
             wave_dir.mkdir(parents=True, exist_ok=True)
 
-            # Distribute round-robin by volume/page weight so all shards finish simultaneously!
             active_shards = 0
-            buckets = [[] for _ in range(n_shards)]
-            for idx_t, t in enumerate(wave_tasks):
-                buckets[idx_t % n_shards].append(t)
+            buckets = _balance_wave(wave_tasks, n_shards)
 
             for s_idx in range(n_shards):
                 if buckets[s_idx]:
@@ -778,7 +810,7 @@ def run_sharded_download(
             wave_items = []
 
             while done_shards < active_shards:
-                ev = resp_q.get()
+                ev = next_response()
                 etype = ev.get("type")
                 if etype == "book_indexed":
                     abl_worker.emit({

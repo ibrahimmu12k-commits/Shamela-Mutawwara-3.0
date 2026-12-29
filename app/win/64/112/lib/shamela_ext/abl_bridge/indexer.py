@@ -269,8 +269,21 @@ def _make_thread_book_doc(engine, bid, sorter):
     return doc
 
 
+def _download_writer():
+    """Load once per download session. Older embedded JPype can use BookLengths as before."""
+    try:
+        import jpype
+        helper = Path(shamela_sync.get_shamela_home()) / "ext_runtime" / "src" / "shamela-fast.jar"
+        if helper.is_file():
+            jpype.addClassPath(str(helper))
+            return jpype.JClass("shamela.download.SinglePass")
+    except Exception:
+        # Only class loading can fall back. Never retry after adding a document.
+        return None
+
+
 def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorter=None,
-                                page_writer=None, title_writer=None):
+                                page_writer=None, title_writer=None, download_writer=None):
     """Thread-safe high-speed indexer directly into Shamela's native Lucene 10.6.1 writers.
 
     - Uses thread-local engine.Field + per-call LuceneDocument (100% thread-safe across 8+ threads).
@@ -293,6 +306,7 @@ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorte
     Field = engine.Field
     FieldType = engine.FieldType
     BookLengths = getattr(engine, "BookLengths", None)
+    single_pass = download_writer if BookLengths else None
     page_analyzer = page_writer.getAnalyzer() if BookLengths else None
     title_analyzer = title_writer.getAnalyzer() if BookLengths else None
 
@@ -344,10 +358,12 @@ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorte
             if fnums:
                 _add(Field("n_foot", _ANALYSE, " ".join(fnums)).field())
 
-        if BookLengths:
-            BookLengths.add(doc, page_analyzer, True)
-
-        _add_page_doc(doc)
+        if single_pass:
+            single_pass.write(page_writer, doc, True)
+        else:
+            if BookLengths:
+                BookLengths.add(doc, page_analyzer, True)
+            _add_page_doc(doc)
 
     for tid, tparent, ttitle in titles:
         if not ttitle:
@@ -371,10 +387,12 @@ def fast_index_book_into_lucene(bid, pages, titles, delete_existing=False, sorte
             _add(Field("n_body", _ANALYSE, " ".join(tnums)).field())
         _add(Field("parent", _KEY, str(int(tparent or 0))).field())
 
-        if BookLengths:
-            BookLengths.add(doc, title_analyzer, False)
-
-        _add_title_doc(doc)
+        if single_pass:
+            single_pass.write(title_writer, doc, False)
+        else:
+            if BookLengths:
+                BookLengths.add(doc, title_analyzer, False)
+            _add_title_doc(doc)
 
 
 def _commit_lucene_indexes(names):
@@ -698,6 +716,7 @@ class BatchInstallSession(object):
     def _ensure_writers_and_pool(self):
         import engine
         if self._page_writer is None:
+            self._download_writer = _download_writer()
             self._page_writer = engine.Index.writer("page")
         if self._title_writer is None:
             self._title_writer = engine.Index.writer("title")
@@ -755,6 +774,7 @@ class BatchInstallSession(object):
             sorter=sorter,
             page_writer=self._page_writer,
             title_writer=self._title_writer,
+            download_writer=self._download_writer,
         )
         self._installed_set.add(bid)
 
